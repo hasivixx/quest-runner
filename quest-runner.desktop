@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Quest Runner
+Comment=Make Discord see a game running so play quests count
+Exec=@BINDIR@/quest-gui
+Icon=applications-games
+Terminal=false
+Categories=Utility;Game;
+Keywords=discord;quest;game;
+StartupWMClass=io.github.questrunner.QuestRunner

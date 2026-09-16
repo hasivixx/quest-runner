@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""quest — make Discord think you're playing a game, so "play" quests count.
+
+Discord detects games by scanning running processes for known executable
+names. This copies a tiny idle binary to games/<app_id>/<exe name> and runs
+it where Discord can see it: directly for native Discord, or inside the
+sandbox (via `flatpak enter`) for Flatpak Discord.
+
+  quest search <text>          find a game and its app id
+  quest run <app_id|name> [-e N] [-m MIN]
+                               start a fake game (-e picks the executable, -m auto-stops)
+  quest status                 show running fake games
+  quest stop [app_id]          stop one or all fake games
+  quest open                   open the Quests page in Discord (for video quests)
+  quest update                 refresh the game list from Discord
+  quest clean                  stop everything and delete the fake game files
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "quest-runner"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "quest-runner"
+GAME_LIST = CACHE / "detectable.json"
+API = "https://discord.com/api/applications/detectable"
+QUESTS_URI = "discord://-/quest-home"
+QUESTS_WEB = "https://discord.com/quest-home"
+MAX_AGE = 24 * 3600
+
+# Main client binary names; helper processes carry a --type= flag
+DISCORD_BINS = {"Discord", "DiscordCanary", "DiscordPTB"}
+# Every fake game lives under a directory containing this, wherever it is
+MARK = "/quest-runner/games/"
+
+
+class QuestError(Exception):
+    pass
+
+
+def die(msg):
+    raise QuestError(msg)
+
+
+def dummy_path():
+    for p in (DATA / "dummy", Path(__file__).resolve().parent.parent / "build/dummy"):
+        if p.exists():
+            return p
+    die("dummy binary not found — run ./install.sh")
+
+
+# game list
+
+def fetch_list():
+    req = urllib.request.Request(API, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = r.read()
+    json.loads(data)  # validate before caching
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = GAME_LIST.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(GAME_LIST)
+
+
+def load_games():
+    if not GAME_LIST.exists() or time.time() - GAME_LIST.stat().st_mtime > MAX_AGE:
+        try:
+            fetch_list()
+        except Exception as e:
+            if not GAME_LIST.exists():
+                die(f"couldn't download the game list: {e}")
+            print(f"quest: couldn't refresh game list ({e}), using cached copy", file=sys.stderr)
+    return json.loads(GAME_LIST.read_text())
+
+
+def usable_exes(game):
+    # '>' prefixed names are Discord's special matchers, not real paths
+    return [e for e in game.get("executables") or []
+            if e["os"] in ("linux", "win32") and not e["name"].startswith(">")]
+
+
+def default_exe(exes):
+    # Prefer a native Linux name, else the most specific (folder-qualified) Windows one
+    linux = [e for e in exes if e["os"] == "linux"]
+    return linux[0] if linux else max(exes, key=lambda e: e["name"].count("/"))
+
+
+def find_game(games, query):
+    if query.isdigit():
+        for g in games:
+            if g["id"] == query:
+                return g
+        die(f"no game with id {query}")
+    q = query.lower()
+    exact = [g for g in games if g["name"].lower() == q]
+    if exact:
+        return exact[0]
+    hits = [g for g in games if q in g["name"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(f"no game matching '{query}' (try: quest search {query})")
+    print_games(hits[:15])
+    die(f"{len(hits)} matches — use the app id")
+
+
+def print_games(games):
+    for g in games:
+        exes = ", ".join(f"{e['name']} ({e['os']})" for e in usable_exes(g))
+        print(f"{g['id']:<20} {g['name']}\n{'':<20}   {exes or '(no usable executables)'}")
+
+
+# finding Discord
+
+def pids():
+    return (int(p) for p in os.listdir("/proc") if p.isdigit())
+
+
+def argv_of(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return [b""]
+
+
+def pid_ns(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/ns/pid")
+    except OSError:
+        return None
+
+
+class Target:
+    """Where Discord runs, and so where/how a fake game has to be started."""
+
+    def __init__(self, kind, label, games_dir, instance=None):
+        self.kind, self.label, self.games_dir, self.instance = kind, label, games_dir, instance
+
+    def command(self, exe_path):
+        if self.kind == "flatpak":
+            return ["flatpak", "enter", self.instance, str(exe_path)]
+        return [str(exe_path)]
+
+
+def flatpak_instances():
+    try:
+        out = subprocess.run(["flatpak", "ps", "--columns=instance,child-pid,application"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line.split() for line in out.splitlines() if len(line.split()) == 3]
+
+
+def find_discord():
+    host_ns = pid_ns("self")
+    for pid in pids():
+        argv = argv_of(pid)
+        if os.path.basename(argv[0]).decode(errors="replace") not in DISCORD_BINS:
+            continue
+        if any(a.startswith(b"--type=") for a in argv):
+            continue
+        ns = pid_ns(pid)
+        if ns == host_ns:
+            return Target("native", "Discord (native)", DATA / "games")
+        # Sandboxed: Discord only sees processes in its own PID namespace
+        for instance, child, app in flatpak_instances():
+            if pid_ns(child) == ns:
+                # ~/.var/app/<app> is mounted at the same path inside the sandbox
+                games = HOME / ".var/app" / app / "data/quest-runner/games"
+                return Target("flatpak", f"{app} (Flatpak)", games, instance)
+    die("Discord isn't running — open the Discord desktop app first")
+
+
+# fake games
+
+def running():
+    """{pid: exe path} of fake games we started."""
+    procs = {}
+    for pid in pids():
+        argv0 = argv_of(pid)[0].decode(errors="replace")
+        if MARK in argv0 and argv0.startswith(str(HOME)):
+            procs[pid] = argv0
+    return procs
+
+
+def app_id_of(path):
+    return path.split(MARK, 1)[1].split("/", 1)[0]
+
+
+def exe_of(path):
+    return path.split(MARK, 1)[1].split("/", 1)[1]
+
+
+def stop(app_id=None):
+    n = 0
+    for pid, path in running().items():
+        if app_id is None or app_id_of(path) == app_id:
+            try:
+                os.kill(pid, 15)
+                n += 1
+            except ProcessLookupError:
+                pass
+    return n
+
+
+def launch(game, exe):
+    """Put the dummy in place as `exe` and start it where Discord can see it."""
+    dummy = dummy_path()
+    target = find_discord()
+    rel = exe["name"].replace("\\", "/").strip("/")
+    if not rel or ".." in Path(rel).parts:
+        die(f"refusing odd executable path: {exe['name']!r}")
+    path = target.games_dir / game["id"] / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    shutil.copyfile(dummy, tmp)
+    tmp.chmod(0o755)
+
+    stop(game["id"])
+    time.sleep(0.2)
+    tmp.replace(path)  # can't overwrite a running binary in place
+    subprocess.Popen(target.command(path), cwd=path.parent, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(30):
+        time.sleep(0.1)
+        if any(app_id_of(p) == game["id"] for p in running().values()):
+            return rel
+    die(f"fake game didn't start ({target.label})")
+
+
+def game_dirs():
+    return [DATA / "games", *(HOME / ".var/app").glob("*/data/quest-runner/games")]
+
+
+def clean():
+    stop()
+    time.sleep(0.2)
+    for d in game_dirs():
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def open_quests():
+    for uri in (QUESTS_URI, QUESTS_WEB):
+        try:
+            if subprocess.run(["xdg-open", uri], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=15).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    die(f"couldn't open {QUESTS_WEB}")
+
+
+# CLI
+
+def cmd_run(args):
+    game = find_game(load_games(), args.game)
+    exes = usable_exes(game)
+    if not exes:
+        die(f"{game['name']} has no executables Discord can detect on Linux")
+    if args.exe is None:
+        exe = default_exe(exes)
+    else:
+        if not 1 <= args.exe <= len(exes):
+            for i, e in enumerate(exes, 1):
+                print(f"  {i}. {e['name']} ({e['os']})")
+            die(f"-e must be 1..{len(exes)}")
+        exe = exes[args.exe - 1]
+
+    rel = launch(game, exe)
+    print(f"▶ Playing {game['name']}  [{rel}]")
+    if not args.minutes:
+        print(f"  stop with: quest stop {game['id']}")
+        return
+    print(f"  auto-stop in {args.minutes:g} min (Ctrl+C to stop now)")
+    try:
+        end = time.time() + args.minutes * 60
+        while (left := end - time.time()) > 0:
+            print(f"\r  {int(left // 60):02d}:{int(left % 60):02d} left ", end="", flush=True)
+            time.sleep(1)
+        print()
+    except KeyboardInterrupt:
+        print()
+    stop(game["id"])
+    print(f"■ Stopped {game['name']}")
+
+
+def cmd_status():
+    procs = running()
+    if not procs:
+        print("no fake games running")
+        return
+    names = {g["id"]: g["name"] for g in load_games()}
+    for pid, path in procs.items():
+        aid = app_id_of(path)
+        print(f"{pid:<8} {aid:<20} {names.get(aid, '?')}  [{exe_of(path)}]")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="quest", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="find a game")
+    s.add_argument("text", nargs="+")
+    r = sub.add_parser("run", help="start a fake game")
+    r.add_argument("game", nargs="+", help="app id or name")
+    r.add_argument("-e", "--exe", type=int, help="executable number (order shown by search)")
+    r.add_argument("-m", "--minutes", type=float, help="auto-stop after N minutes")
+    st = sub.add_parser("stop", help="stop fake games")
+    st.add_argument("app_id", nargs="?")
+    sub.add_parser("status", help="list running fake games")
+    sub.add_parser("open", help="open Discord's Quests page")
+    sub.add_parser("update", help="refresh the game list")
+    sub.add_parser("clean", help="stop all and delete fake game files")
+    args = p.parse_args()
+
+    if args.cmd == "search":
+        q = " ".join(args.text).lower()
+        hits = [g for g in load_games() if q in g["name"].lower()]
+        print_games(hits[:25])
+        if len(hits) > 25:
+            print(f"... {len(hits) - 25} more, be more specific")
+        if not hits:
+            print("no matches")
+    elif args.cmd == "run":
+        args.game = " ".join(args.game)
+        cmd_run(args)
+    elif args.cmd == "stop":
+        print(f"stopped {stop(args.app_id)} process(es)")
+    elif args.cmd == "status":
+        cmd_status()
+    elif args.cmd == "open":
+        open_quests()
+    elif args.cmd == "update":
+        fetch_list()
+        print(f"game list updated ({len(json.loads(GAME_LIST.read_text()))} games)")
+    elif args.cmd == "clean":
+        clean()
+        print("stopped all fake games and removed their files")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except QuestError as e:
+        print(f"quest: {e}", file=sys.stderr)
+        sys.exit(1)
