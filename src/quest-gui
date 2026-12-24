@@ -26,11 +26,11 @@ q = SourceFileLoader("quest", str(Path(__file__).resolve().parent / "quest")).lo
 
 
 def boot_time():
-    with open("/proc/stat") as f:
-        for line in f:
-            if line.startswith("btime"):
-                return int(line.split()[1])
-    return 0
+	with open("/proc/stat") as f:
+		for line in f:
+			if line.startswith("btime"):
+				return int(line.split()[1])
+	return 0
 
 
 BOOT = boot_time()
@@ -38,295 +38,295 @@ TICKS = os.sysconf("SC_CLK_TCK")
 
 
 def started_at(pid):
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            # field 22 (starttime) comes after the ")" that closes the comm field
-            fields = f.read().rsplit(")", 1)[1].split()
-        return BOOT + int(fields[19]) / TICKS
-    except (OSError, IndexError, ValueError):
-        return time.time()
+	try:
+		with open(f"/proc/{pid}/stat") as f:
+			# field 22 (starttime) comes after the ")" that closes the comm field
+			fields = f.read().rsplit(")", 1)[1].split()
+		return BOOT + int(fields[19]) / TICKS
+	except (OSError, IndexError, ValueError):
+		return time.time()
 
 
 def fmt(secs):
-    secs = max(0, int(secs))
-    h, rem = divmod(secs, 3600)
-    return f"{h}:{rem // 60:02d}:{rem % 60:02d}" if h else f"{rem // 60:02d}:{rem % 60:02d}"
+	secs = max(0, int(secs))
+	h, rem = divmod(secs, 3600)
+	return f"{h}:{rem // 60:02d}:{rem % 60:02d}" if h else f"{rem // 60:02d}:{rem % 60:02d}"
 
 
 class QuestWindow(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Quest Runner")
-        self.set_default_size(560, 720)
-        self.games = []
-        self.names = {}
-        self.deadlines = {}  # app_id -> epoch when auto-stop fires
-        self.busy = set()  # app_ids currently launching
+	def __init__(self, app):
+		super().__init__(application=app, title="Quest Runner")
+		self.set_default_size(560, 720)
+		self.games = []
+		self.names = {}
+		self.deadlines = {}  # app_id -> epoch when auto-stop fires
+		self.busy = set()  # app_ids currently launching
 
-        header = Adw.HeaderBar()
-        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic",
-                                      tooltip_text="Download the latest game list from Discord")
-        self.refresh_btn.connect("clicked", lambda _: self.load(force=True))
-        header.pack_end(self.refresh_btn)
-        quests_btn = Gtk.Button(icon_name="starred-symbolic", tooltip_text="Open Quests in Discord")
-        quests_btn.connect("clicked", self.on_open_quests)
-        header.pack_start(quests_btn)
+		header = Adw.HeaderBar()
+		self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic",
+									  tooltip_text="Download the latest game list from Discord")
+		self.refresh_btn.connect("clicked", lambda _: self.load(force=True))
+		header.pack_end(self.refresh_btn)
+		quests_btn = Gtk.Button(icon_name="starred-symbolic", tooltip_text="Open Quests in Discord")
+		quests_btn.connect("clicked", self.on_open_quests)
+		header.pack_start(quests_btn)
 
-        self.toasts = Adw.ToastOverlay()
-        view = Adw.ToolbarView()
-        view.add_top_bar(header)
-        view.set_content(self.toasts)
-        self.set_content(view)
+		self.toasts = Adw.ToastOverlay()
+		view = Adw.ToolbarView()
+		view.add_top_bar(header)
+		view.set_content(self.toasts)
+		self.set_content(view)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
-                       margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
-        clamp = Adw.Clamp(maximum_size=640, child=body)
-        self.toasts.set_child(clamp)
+		body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+					   margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+		clamp = Adw.Clamp(maximum_size=640, child=body)
+		self.toasts.set_child(clamp)
 
-        # Now playing
-        playing = Adw.PreferencesGroup(title="Now playing")
-        self.stop_all_btn = Gtk.Button(label="Stop all", valign=Gtk.Align.CENTER, sensitive=False)
-        self.stop_all_btn.add_css_class("destructive-action")
-        self.stop_all_btn.connect("clicked", self.on_stop_all)
-        playing.set_header_suffix(self.stop_all_btn)
-        self.playing_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        self.playing_list.add_css_class("boxed-list")
-        self.playing_list.set_placeholder(self.placeholder("Nothing running"))
-        playing.add(self.playing_list)
-        body.append(playing)
-        self.playing_rows = {}  # pid -> (row, time label, app_id, start epoch)
+		# Now playing
+		playing = Adw.PreferencesGroup(title="Now playing")
+		self.stop_all_btn = Gtk.Button(label="Stop all", valign=Gtk.Align.CENTER, sensitive=False)
+		self.stop_all_btn.add_css_class("destructive-action")
+		self.stop_all_btn.connect("clicked", self.on_stop_all)
+		playing.set_header_suffix(self.stop_all_btn)
+		self.playing_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+		self.playing_list.add_css_class("boxed-list")
+		self.playing_list.set_placeholder(self.placeholder("Nothing running"))
+		playing.add(self.playing_list)
+		body.append(playing)
+		self.playing_rows = {}  # pid -> (row, time label, app_id, start epoch)
 
-        # Settings
-        settings = Adw.PreferencesGroup()
-        self.discord_row = Adw.ActionRow(title="Discord", subtitle="Checking…")
-        settings.add(self.discord_row)
-        self.minutes = Adw.SpinRow.new_with_range(0, 600, 1)
-        self.minutes.set_title("Auto-stop after (minutes)")
-        self.minutes.set_subtitle("0 = keep running until you press Stop. Only works while this window is open.")
-        self.minutes.set_value(DEFAULT_MINUTES)
-        settings.add(self.minutes)
-        video = Adw.ActionRow(
-            title="Video quests",
-            subtitle="Watch them in Discord itself — muted in the background is fine. "
-                     "Quest Runner only handles play quests.")
-        open_btn = Gtk.Button(label="Open Quests", valign=Gtk.Align.CENTER)
-        open_btn.connect("clicked", self.on_open_quests)
-        video.add_suffix(open_btn)
-        settings.add(video)
-        body.append(settings)
+		# Settings
+		settings = Adw.PreferencesGroup()
+		self.discord_row = Adw.ActionRow(title="Discord", subtitle="Checking…")
+		settings.add(self.discord_row)
+		self.minutes = Adw.SpinRow.new_with_range(0, 600, 1)
+		self.minutes.set_title("Auto-stop after (minutes)")
+		self.minutes.set_subtitle("0 = keep running until you press Stop. Only works while this window is open.")
+		self.minutes.set_value(DEFAULT_MINUTES)
+		settings.add(self.minutes)
+		video = Adw.ActionRow(
+			title="Video quests",
+			subtitle="Watch them in Discord itself — muted in the background is fine. "
+					 "Quest Runner only handles play quests.")
+		open_btn = Gtk.Button(label="Open Quests", valign=Gtk.Align.CENTER)
+		open_btn.connect("clicked", self.on_open_quests)
+		video.add_suffix(open_btn)
+		settings.add(video)
+		body.append(settings)
 
-        # Search
-        self.search = Gtk.SearchEntry(placeholder_text="Search games…", sensitive=False)
-        self.search.connect("search-changed", lambda _: self.refilter())
-        body.append(self.search)
+		# Search
+		self.search = Gtk.SearchEntry(placeholder_text="Search games…", sensitive=False)
+		self.search.connect("search-changed", lambda _: self.refilter())
+		body.append(self.search)
 
-        self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
-        self.results.add_css_class("boxed-list")
-        self.status = self.placeholder("Loading game list…")
-        self.results.set_placeholder(self.status)
-        scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.results)
-        body.append(scroller)
+		self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
+		self.results.add_css_class("boxed-list")
+		self.status = self.placeholder("Loading game list…")
+		self.results.set_placeholder(self.status)
+		scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.results)
+		body.append(scroller)
 
-        self.load()
-        GLib.timeout_add_seconds(1, self.tick)
-        self.tick()
-        GLib.timeout_add_seconds(5, self.check_discord)
-        self.check_discord()
+		self.load()
+		GLib.timeout_add_seconds(1, self.tick)
+		self.tick()
+		GLib.timeout_add_seconds(5, self.check_discord)
+		self.check_discord()
 
-    @staticmethod
-    def placeholder(text):
-        label = Gtk.Label(label=text, margin_top=18, margin_bottom=18)
-        label.add_css_class("dim-label")
-        return label
+	@staticmethod
+	def placeholder(text):
+		label = Gtk.Label(label=text, margin_top=18, margin_bottom=18)
+		label.add_css_class("dim-label")
+		return label
 
-    def toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+	def toast(self, text):
+		self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
 
-    # game list
+	# game list
 
-    def load(self, force=False):
-        self.refresh_btn.set_sensitive(False)
+	def load(self, force=False):
+		self.refresh_btn.set_sensitive(False)
 
-        def work():
-            err = None
-            try:
-                if force:
-                    q.fetch_list()
-                games = q.load_games()
-            except Exception as e:
-                games, err = None, e
-            GLib.idle_add(self.loaded, games, err)
+		def work():
+			err = None
+			try:
+				if force:
+					q.fetch_list()
+				games = q.load_games()
+			except Exception as e:
+				games, err = None, e
+			GLib.idle_add(self.loaded, games, err)
 
-        threading.Thread(target=work, daemon=True).start()
+		threading.Thread(target=work, daemon=True).start()
 
-    def loaded(self, games, err):
-        self.refresh_btn.set_sensitive(True)
-        if err:
-            self.toast(f"Couldn't load game list: {err}")
-        if games:
-            self.games = sorted(games, key=lambda g: g["name"].lower())
-            self.names = {g["id"]: g["name"] for g in games}
-            self.search.set_sensitive(True)
-            self.search.grab_focus()
-            self.refilter()
-        elif not self.games:
-            self.status.set_label("No game list — check your connection and press refresh")
-        return False
+	def loaded(self, games, err):
+		self.refresh_btn.set_sensitive(True)
+		if err:
+			self.toast(f"Couldn't load game list: {err}")
+		if games:
+			self.games = sorted(games, key=lambda g: g["name"].lower())
+			self.names = {g["id"]: g["name"] for g in games}
+			self.search.set_sensitive(True)
+			self.search.grab_focus()
+			self.refilter()
+		elif not self.games:
+			self.status.set_label("No game list — check your connection and press refresh")
+		return False
 
-    def refilter(self):
-        self.results.remove_all()
-        text = self.search.get_text().strip().lower()
-        if not text:
-            self.status.set_label(f"{len(self.games):,} games — type to search")
-            return
-        if text.isdigit():
-            hits = [g for g in self.games if g["id"] == text]
-        else:
-            # names that start with the query first, then contains
-            hits = [g for g in self.games if g["name"].lower().startswith(text)]
-            seen = {g["id"] for g in hits}
-            hits += [g for g in self.games if text in g["name"].lower() and g["id"] not in seen]
-        hits = [g for g in hits if q.usable_exes(g)]
-        self.status.set_label("No matches")
-        for g in hits[:MAX_RESULTS]:
-            self.results.append(self.game_row(g))
+	def refilter(self):
+		self.results.remove_all()
+		text = self.search.get_text().strip().lower()
+		if not text:
+			self.status.set_label(f"{len(self.games):,} games — type to search")
+			return
+		if text.isdigit():
+			hits = [g for g in self.games if g["id"] == text]
+		else:
+			# names that start with the query first, then contains
+			hits = [g for g in self.games if g["name"].lower().startswith(text)]
+			seen = {g["id"] for g in hits}
+			hits += [g for g in self.games if text in g["name"].lower() and g["id"] not in seen]
+		hits = [g for g in hits if q.usable_exes(g)]
+		self.status.set_label("No matches")
+		for g in hits[:MAX_RESULTS]:
+			self.results.append(self.game_row(g))
 
-    def game_row(self, game):
-        exes = q.usable_exes(game)
-        row = Adw.ActionRow(title=GLib.markup_escape_text(game["name"]), subtitle=game["id"])
-        row.set_subtitle_selectable(True)
+	def game_row(self, game):
+		exes = q.usable_exes(game)
+		row = Adw.ActionRow(title=GLib.markup_escape_text(game["name"]), subtitle=game["id"])
+		row.set_subtitle_selectable(True)
 
-        dropdown = None
-        if len(exes) > 1:
-            labels = [f"{e['name']} ({e['os']})" for e in exes]
-            dropdown = Gtk.DropDown.new_from_strings(labels)
-            dropdown.set_selected(exes.index(q.default_exe(exes)))
-            dropdown.set_valign(Gtk.Align.CENTER)
-            dropdown.set_tooltip_text("Executable name Discord looks for")
-            row.add_suffix(dropdown)
-        else:
-            row.set_subtitle(GLib.markup_escape_text(f"{game['id']} · {exes[0]['name']}"))
+		dropdown = None
+		if len(exes) > 1:
+			labels = [f"{e['name']} ({e['os']})" for e in exes]
+			dropdown = Gtk.DropDown.new_from_strings(labels)
+			dropdown.set_selected(exes.index(q.default_exe(exes)))
+			dropdown.set_valign(Gtk.Align.CENTER)
+			dropdown.set_tooltip_text("Executable name Discord looks for")
+			row.add_suffix(dropdown)
+		else:
+			row.set_subtitle(GLib.markup_escape_text(f"{game['id']} · {exes[0]['name']}"))
 
-        play = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER,
-                          tooltip_text="Play")
-        play.add_css_class("suggested-action")
-        play.add_css_class("circular")
-        play.connect("clicked", self.on_play, game, exes, dropdown)
-        row.add_suffix(play)
-        return row
+		play = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER,
+						  tooltip_text="Play")
+		play.add_css_class("suggested-action")
+		play.add_css_class("circular")
+		play.connect("clicked", self.on_play, game, exes, dropdown)
+		row.add_suffix(play)
+		return row
 
-    def on_open_quests(self, _):
-        def work():
-            try:
-                q.open_quests()
-            except Exception as e:
-                GLib.idle_add(self.toast, str(e))
+	def on_open_quests(self, _):
+		def work():
+			try:
+				q.open_quests()
+			except Exception as e:
+				GLib.idle_add(self.toast, str(e))
 
-        threading.Thread(target=work, daemon=True).start()
+		threading.Thread(target=work, daemon=True).start()
 
-    def check_discord(self):
-        def work():
-            try:
-                text = q.find_discord().label
-            except Exception as e:
-                text = str(e).split(" — ")[0]
-            GLib.idle_add(self.discord_row.set_subtitle, GLib.markup_escape_text(text))
+	def check_discord(self):
+		def work():
+			try:
+				text = q.find_discord().label
+			except Exception as e:
+				text = str(e).split(" — ")[0]
+			GLib.idle_add(self.discord_row.set_subtitle, GLib.markup_escape_text(text))
 
-        threading.Thread(target=work, daemon=True).start()
-        return True
+		threading.Thread(target=work, daemon=True).start()
+		return True
 
-    # running games
+	# running games
 
-    def on_play(self, button, game, exes, dropdown):
-        exe = exes[dropdown.get_selected()] if dropdown else exes[0]
-        if game["id"] in self.busy:
-            return
-        self.busy.add(game["id"])
-        button.set_sensitive(False)
-        minutes = self.minutes.get_value()
+	def on_play(self, button, game, exes, dropdown):
+		exe = exes[dropdown.get_selected()] if dropdown else exes[0]
+		if game["id"] in self.busy:
+			return
+		self.busy.add(game["id"])
+		button.set_sensitive(False)
+		minutes = self.minutes.get_value()
 
-        def work():
-            err = None
-            try:
-                q.launch(game, exe)
-            except Exception as e:
-                err = e
-            GLib.idle_add(self.launched, button, game, minutes, err)
+		def work():
+			err = None
+			try:
+				q.launch(game, exe)
+			except Exception as e:
+				err = e
+			GLib.idle_add(self.launched, button, game, minutes, err)
 
-        threading.Thread(target=work, daemon=True).start()
+		threading.Thread(target=work, daemon=True).start()
 
-    def launched(self, button, game, minutes, err):
-        self.busy.discard(game["id"])
-        button.set_sensitive(True)
-        if err:
-            self.toast(str(err))
-            return False
-        if minutes > 0:
-            self.deadlines[game["id"]] = time.time() + minutes * 60
-        else:
-            self.deadlines.pop(game["id"], None)
-        self.toast(f"Playing {game['name']}")
-        self.tick()
-        return False
+	def launched(self, button, game, minutes, err):
+		self.busy.discard(game["id"])
+		button.set_sensitive(True)
+		if err:
+			self.toast(str(err))
+			return False
+		if minutes > 0:
+			self.deadlines[game["id"]] = time.time() + minutes * 60
+		else:
+			self.deadlines.pop(game["id"], None)
+		self.toast(f"Playing {game['name']}")
+		self.tick()
+		return False
 
-    def stop(self, app_id):
-        self.deadlines.pop(app_id, None)
-        q.stop(app_id)
-        self.tick()
+	def stop(self, app_id):
+		self.deadlines.pop(app_id, None)
+		q.stop(app_id)
+		self.tick()
 
-    def on_stop_all(self, _):
-        self.deadlines.clear()
-        q.stop()
-        self.tick()
+	def on_stop_all(self, _):
+		self.deadlines.clear()
+		q.stop()
+		self.tick()
 
-    def tick(self):
-        procs = q.running()
-        now = time.time()
+	def tick(self):
+		procs = q.running()
+		now = time.time()
 
-        for app_id, deadline in list(self.deadlines.items()):
-            if now >= deadline:
-                self.deadlines.pop(app_id)
-                q.stop(app_id)
-                self.toast(f"Auto-stopped {self.names.get(app_id, app_id)}")
-                procs = q.running()
+		for app_id, deadline in list(self.deadlines.items()):
+			if now >= deadline:
+				self.deadlines.pop(app_id)
+				q.stop(app_id)
+				self.toast(f"Auto-stopped {self.names.get(app_id, app_id)}")
+				procs = q.running()
 
-        for pid in list(self.playing_rows):
-            if pid not in procs:
-                self.playing_list.remove(self.playing_rows.pop(pid)[0])
+		for pid in list(self.playing_rows):
+			if pid not in procs:
+				self.playing_list.remove(self.playing_rows.pop(pid)[0])
 
-        for pid, path in procs.items():
-            app_id = q.app_id_of(path)
-            if pid not in self.playing_rows:
-                row = Adw.ActionRow(title=GLib.markup_escape_text(self.names.get(app_id, app_id)),
-                                    subtitle=GLib.markup_escape_text(q.exe_of(path)))
-                clock = Gtk.Label()
-                clock.add_css_class("numeric")
-                row.add_suffix(clock)
-                stop = Gtk.Button(icon_name="media-playback-stop-symbolic", valign=Gtk.Align.CENTER,
-                                  tooltip_text="Stop")
-                stop.add_css_class("destructive-action")
-                stop.add_css_class("circular")
-                stop.connect("clicked", lambda _, a=app_id: self.stop(a))
-                row.add_suffix(stop)
-                self.playing_list.append(row)
-                self.playing_rows[pid] = (row, clock, app_id, started_at(pid))
-            _, clock, app_id, start = self.playing_rows[pid]
-            text = f"played {fmt(now - start)}"
-            if app_id in self.deadlines:
-                text += f" · stops in {fmt(self.deadlines[app_id] - now)}"
-            clock.set_label(text)
+		for pid, path in procs.items():
+			app_id = q.app_id_of(path)
+			if pid not in self.playing_rows:
+				row = Adw.ActionRow(title=GLib.markup_escape_text(self.names.get(app_id, app_id)),
+									subtitle=GLib.markup_escape_text(q.exe_of(path)))
+				clock = Gtk.Label()
+				clock.add_css_class("numeric")
+				row.add_suffix(clock)
+				stop = Gtk.Button(icon_name="media-playback-stop-symbolic", valign=Gtk.Align.CENTER,
+								  tooltip_text="Stop")
+				stop.add_css_class("destructive-action")
+				stop.add_css_class("circular")
+				stop.connect("clicked", lambda _, a=app_id: self.stop(a))
+				row.add_suffix(stop)
+				self.playing_list.append(row)
+				self.playing_rows[pid] = (row, clock, app_id, started_at(pid))
+			_, clock, app_id, start = self.playing_rows[pid]
+			text = f"played {fmt(now - start)}"
+			if app_id in self.deadlines:
+				text += f" · stops in {fmt(self.deadlines[app_id] - now)}"
+			clock.set_label(text)
 
-        self.stop_all_btn.set_sensitive(bool(procs))
-        return True
+		self.stop_all_btn.set_sensitive(bool(procs))
+		return True
 
 
 class App(Adw.Application):
-    def __init__(self):
-        super().__init__(application_id=APP_ID)
+	def __init__(self):
+		super().__init__(application_id=APP_ID)
 
-    def do_activate(self):
-        win = self.get_active_window() or QuestWindow(self)
-        win.present()
+	def do_activate(self):
+		win = self.get_active_window() or QuestWindow(self)
+		win.present()
 
 
 if __name__ == "__main__":
-    sys.exit(App().run(sys.argv))
+	sys.exit(App().run(sys.argv))
