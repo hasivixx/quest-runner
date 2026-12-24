@@ -7,12 +7,12 @@ names. Quest Runner starts a tiny idle process (≈5 KB, uses no CPU) with the
 right name, so Discord shows "Playing …" and counts the quest time.
 
 Works with the **native** Discord client and the **Flatpak** one
-(`com.discordapp.Discord`), including Canary and PTB.
+(`com.discordapp.Discord`), including Canary, PTB, and Phoenix.
 
 ## Install
 
 ```sh
-git clone https://github.com/xenutheflock/quest-runner
+git clone https://github.com/hasivixx/quest-runner
 cd quest-runner
 ./install.sh
 ```
@@ -94,6 +94,8 @@ responsible for account actions or anything else that results.
 Not affiliated with or endorsed by Discord Inc.
 
 ## Credits
+
+[quest-runner (original repo)](https://github.com/xenutheflock/quest-runner)
 
 Inspired by
 [markterence/discord-quest-completer](https://github.com/markterence/discord-quest-completer)
